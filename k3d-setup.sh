@@ -12,6 +12,7 @@
 
 if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
 
 # Colours
 RED='\033[0;31m';   GREEN='\033[0;32m';  YELLOW='\033[1;33m'
@@ -247,6 +248,12 @@ else
   success "Cluster '${CLUSTER_NAME}' created"
 fi
 kubectl config use-context "k3d-${CLUSTER_NAME}" > /dev/null
+if [ "$OS" = "windows" ]; then
+  api_server=$(kubectl config view -o jsonpath="{.clusters[?(@.name=='k3d-${CLUSTER_NAME}')].cluster.server}" 2>/dev/null || true)
+  if [[ "$api_server" == *"host.docker.internal"* ]]; then
+    kubectl config set-cluster "k3d-${CLUSTER_NAME}" --server="${api_server/host.docker.internal/127.0.0.1}" > /dev/null
+  fi
+fi
 start_spinner "Waiting for API server..."
 until kubectl get nodes &>/dev/null 2>&1; do sleep 2; done
 stop_spinner

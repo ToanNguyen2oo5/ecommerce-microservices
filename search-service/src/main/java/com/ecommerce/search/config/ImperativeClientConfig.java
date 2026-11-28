@@ -17,9 +17,13 @@ public class ImperativeClientConfig extends ElasticsearchConfiguration {
 
     @Override
     public ClientConfiguration clientConfiguration() {
-        return ClientConfiguration.builder()
-                .connectedTo(elasticsearchConfig.getUrl())
-                .withBasicAuth(elasticsearchConfig.getUsername(), elasticsearchConfig.getPassword())
-                .build();
+        String hostAndPort = elasticsearchConfig.getUrl()
+                .replaceFirst("^https?://", "")
+                .replaceAll("/+$", "");
+        var builder = ClientConfiguration.builder().connectedTo(hostAndPort);
+        if (elasticsearchConfig.getUsername() != null && !elasticsearchConfig.getUsername().isBlank()) {
+            builder.withBasicAuth(elasticsearchConfig.getUsername(), elasticsearchConfig.getPassword());
+        }
+        return builder.build();
     }
 }

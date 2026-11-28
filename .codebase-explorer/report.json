@@ -1,0 +1,620 @@
+{
+  "meta": {
+    "project": "ecommerce-microservices",
+    "generated_at": "2026-11-23T22:35:00+07:00",
+    "version": "1.0",
+    "tier": "full-report",
+    "user_intent": "Full-stack microservices onboarding and cross-service runtime flow architecture"
+  },
+  "overview": {
+    "summary_markdown": "**ecommerce-microservices** là nền tảng thương mại điện tử cloud-native theo kiến trúc **13 microservices Spring Boot 3.3.5 (Java 21 + Virtual Threads)**, kết hợp thư viện nền tảng dùng chung `common-lib` (7 module auto-configuration), API Gateway **Apache APISIX 3.9**, monorepo frontend **Next.js 16** (gồm storefront `@ecommerce/web` và trang quản trị `@ecommerce/admin`), cùng đầy đủ hạ tầng **PostgreSQL 16 (database-per-service)**, **Apache Kafka 3.9 (KRaft)**, **Elasticsearch 8**, **Redis 7**, **Keycloak 26** và **RustFS (S3-compatible)**.\n\n### Những quyết định thiết kế quan trọng nhất (20% cốt lõi cần nắm trước)\n- **Edge Gateway bằng Apache APISIX thay cho Spring Cloud Gateway**: Trình duyệt gọi trực tiếp `api.<root-domain>` (bỏ qua server Next.js); APISIX xử lý rate-limit toàn cục (1200 req/60s), CORS, Prometheus metrics, rewrite prefix ngữ cảnh (`^/(.*)` → `/<service>/$1`) và kiểm tra JWT bằng plugin `openid-connect` (`RS256` qua JWKS của Keycloak).\n- **Bảo mật hai lớp (Defense-in-Depth) & SSO qua Backend-Mediated Ticket**: Ngoài kiểm tra JWT tại APISIX, mọi microservice đều tự động bật OAuth2 Resource Server qua `common-security` (`BaseSecurityConfig`) và map role kép (`ADMIN` + `ROLE_ADMIN`) qua `KeycloakRealmRoleConverter`. Luồng đăng nhập dùng Authorization Code đi qua `auth-service`, đổi mã thành **single-use ticket** trong `SsoSessionStore` để JWT không bao giờ lộ trên URL.\n- **Chuẩn hóa cross-cutting qua `common-lib` Auto-Configuration**: 7 module con cung cấp sẵn `CorrelationIdFilter` (MDC `X-Correlation-Id`), `RestClient` pooled trên Apache HttpClient 5 tự truyền correlation header, AOP logging `@LogPerformance`, Keycloak Admin adapter, Kafka CDC base, và S3 storage adapter cho RustFS.\n- **Triển khai một lệnh trên Docker Compose & Kubernetes (k3d + ArgoCD)**: Đóng gói container không cần Dockerfile bằng **Jib** (`eclipse-temurin:21-jre-alpine`), health/metrics tách riêng trên management port `9000` (`/actuator/health`, `/actuator/prometheus`).",
+    "architecture_markdown": "## Kiến trúc tổng thể 4 tầng\n\n### 1. Client & Edge Layer (`frontend/` + `deploy/apisix/` + `k8s/gateway/`)\n- **Frontend Turborepo (`pnpm` + Next.js 16 + React 19)**: Gồm `apps/web` (storefront khách hàng) và `apps/admin` (portal quản trị), chia sẻ chung `@ecommerce/lib` (Axios client, Zustand stores, types) và `@ecommerce/ui`. Hàm `resolveApiBaseUrl()` tự động suy ra host `api.<root-domain>` để browser gửi request trực tiếp tới APISIX.\n- **Apache APISIX 3.9**: Đóng vai trò điểm vào duy nhất cho 13 backend services. Mỗi Spring Boot service có `server.servlet.context-path` riêng (`/auth`, `/product`, `/order`, `/payment`, `/search`...), nên APISIX áp dụng `proxy-rewrite` trên từng route và gắn `openid-connect` (`bearer_only: true`) cho mọi route bảo vệ.\n\n### 2. Shared Platform Layer (`common-lib/`)\nThư viện nội bộ 7 module dùng cơ chế Spring Boot Auto-Configuration (`@ConditionalOnMissingBean`), giúp từng service có thể ghi đè khi cần:\n- `common-core`: `ApiResponse`, `PageResponse`, `BusinessException`, `ErrorCode`, `Messages` (i18n mặc định `vi`).\n- `common-spring`: `CorrelationIdFilter` (`HIGHEST_PRECEDENCE`), `RestClientAutoConfiguration` (HttpClient 5 pool + tự động forward `X-Correlation-Id` / `X-Request-Id`), `ApiExceptionHandler`, JPA Auditing, OpenAPI/Swagger PKCE, CSV exporter.\n- `common-security`: `BaseSecurityConfig` (stateless JWT) + `KeycloakRealmRoleConverter`.\n- `common-keycloak`: `KeycloakAuthClient` tái sử dụng một `RestClient` cho cả token endpoints và Admin API.\n- `common-kafka`: `BaseCdcConsumer` + `RetrySupportDql` cho consumer CDC.\n- `common-logging`: `LoggerAspect` đo hiệu năng theo ngưỡng cấu hình (`threshold-ms: 50`) qua `@LogPerformance` và `@Loggable`.\n- `common-storage`: `S3ObjectStorageService` (AWS SDK v2) làm việc với **RustFS**.\n\n### 3. Domain Microservices (13 Spring Boot 3 Services)\nMỗi service sở hữu schema/database PostgreSQL riêng biệt (khởi tạo qua `docker/postgres/init/` và migration bằng Liquibase):\n- **Identity**: `auth-service` (8088) — SSO handshake, user/role management, đồng bộ Keycloak + DB cục bộ có rollback bù trừ.\n- **Commerce Core**: `product-service` (8086), `order-service` (8084), `payment-service` (8085), `inventory-service` (8082), `shipping-service` (8087).\n- **Discovery, Media & Async**: `search-service` (8094, Elasticsearch + Kafka CDC), `media-service` (8083, RustFS S3), `notification-service` (8090, Kafka consumer + SMTP).\n- **Catalog & Checkout Extensions**: `promotion-service` (8093), `tax-service` (8091), `rating-service` (8089), `favourite-service` (8081).\n\n### 4. Điểm cần lưu ý khi vận hành & mở rộng\n- **Trạng thái in-memory của `SsoSessionStore`**: `auth-service` đang lưu `state` và `ticket` trong `ConcurrentHashMap`; khi scale >1 replica cần chuyển sang **Redis** (đã có sẵn trong cluster).\n- **Cơ chế gọi nội bộ không đồng nhất**: `order-service` gọi `http://product-service:8086` theo DNS container/K8s, trong khi `payment-service/CallAPI` vẫn còn dấu vết URL kiểu Eureka (`http://ORDER-SERVICE`, `http://AUTH-SERVICE`) sau khi gỡ Spring Cloud.\n- **Luồng Checkout đặt tại Client**: Trang checkout ở `frontend/apps/web` gọi tuần tự `POST /api/orders` rồi `POST /api/payments`, sau đó `payment-service` phát sự kiện Kafka `SUCCESSFUL` để `notification-service` xử lý bất đồng bộ.",
+    "architecture_mermaid": "flowchart TD\n    User[\"Browser (Storefront / Admin)\"] --> NextJS[\"Next.js 16 Monorepo (apps/web, apps/admin)\"]\n    User -->|\"Direct API calls (api.domain)\"| APISIX[\"Apache APISIX 3.9 Gateway (Rate Limit, CORS, OIDC JWT, Rewrite)\"]\n    APISIX <-->|\"JWKS / OIDC Discovery\"| Keycloak[\"Keycloak 26 (OAuth2 / OIDC)\"]\n\n    APISIX --> AuthSvc[\"auth-service :8088\"]\n    APISIX --> ProductSvc[\"product-service :8086\"]\n    APISIX --> OrderSvc[\"order-service :8084\"]\n    APISIX --> PaymentSvc[\"payment-service :8085\"]\n    APISIX --> SearchSvc[\"search-service :8094\"]\n    APISIX --> MediaSvc[\"media-service :8083\"]\n    APISIX --> OtherSvcs[\"Other Services (inventory, shipping, promotion, tax, rating, favourite, notification)\"]\n\n    AuthSvc <-->|\"Admin API & Code Exchange\"| Keycloak\n    AuthSvc --> PG[(\"PostgreSQL 16 (Database-per-Service)\")]\n    ProductSvc --> PG\n    OrderSvc --> PG\n    PaymentSvc --> PG\n    OtherSvcs --> PG\n\n    OrderSvc -->|\"RestClient HTTP\"| ProductSvc\n    SearchSvc -->|\"RestClient Hydration\"| ProductSvc\n\n    PaymentSvc -->|\"Publish SUCCESSFUL\"| Kafka[\"Apache Kafka 3.9 (KRaft)\"]\n    ProductSvc -.->|\"CDC dbproduct.public.product\"| Kafka\n    Kafka -->|\"Consume Payment Events\"| NotifSvc[\"notification-service :8090\"]\n    Kafka -->|\"Consume Product CDC\"| SearchSvc\n\n    NotifSvc --> SMTP[\"SMTP Mail Server\"]\n    SearchSvc --> ES[(\"Elasticsearch 8\")]\n    MediaSvc --> RustFS[(\"RustFS S3 Storage\")]\n    CommonLib[\"common-lib (7 Auto-Config Modules)\"] -.->|\"Security, MDC, RestClient, Kafka, S3\"| APISIX",
+    "modules": [
+      {
+        "id": "frontend-monorepo",
+        "label": "Frontend Monorepo (Next.js 16)",
+        "summary_markdown": "Quản lý bằng `pnpm` + `Turborepo`, tách rõ storefront (`apps/web`) và admin portal (`apps/admin`) dùng chung `@ecommerce/lib` và `@ecommerce/ui`. Điểm đáng chú ý là `resolveApiBaseUrl()` tự tính `api.<root-domain>` để trình duyệt gọi thẳng APISIX (không proxy qua Next.js), kèm Axios interceptor tự refresh JWT khi gặp `401` và thực hiện checkout 2 bước phía client.",
+        "files": [
+          "frontend/package.json",
+          "frontend/packages/lib/src/api.ts",
+          "frontend/apps/web/src/hooks/useAuth.ts",
+          "frontend/apps/web/src/app/[locale]/auth/callback/page.tsx",
+          "frontend/apps/web/src/app/[locale]/(storefront)/checkout/page.tsx"
+        ],
+        "annotations": {}
+      },
+      {
+        "id": "api-gateway-edge",
+        "label": "Apache APISIX Gateway & K8s Routes",
+        "summary_markdown": "Thay thế hoàn toàn Spring Cloud Gateway (ghi nhận rõ trong parent `pom.xml`). Cấu hình song song cho Docker standalone (`deploy/apisix/apisix.yaml`) và Kubernetes APISIX Ingress CRD (`k8s/gateway/02-routes.yaml`). Thực thi global rate limit (`1200 req/60s` theo IP), CORS, Prometheus metrics cổng `9091`, kiểm tra JWT `RS256` qua JWKS và rewrite URI vào đúng servlet context-path của từng service.",
+        "files": [
+          "deploy/apisix/apisix.yaml",
+          "deploy/apisix/config.yaml",
+          "k8s/gateway/00-plugin-config.yaml",
+          "k8s/gateway/01-global-rule.yaml",
+          "k8s/gateway/02-routes.yaml"
+        ],
+        "annotations": {}
+      },
+      {
+        "id": "common-platform-lib",
+        "label": "Shared Platform Library (common-lib)",
+        "summary_markdown": "Xương sống kỹ thuật gồm 7 module Maven (`common-core`, `common-spring`, `common-security`, `common-keycloak`, `common-kafka`, `common-logging`, `common-storage`). Dùng Spring Boot Auto-Configuration với `@ConditionalOnMissingBean` để cung cấp mặc định bộ lọc `CorrelationIdFilter`, `RestClient` pooled trên Apache HttpClient 5 tự truyền MDC trace headers, dual-authority JWT role converter, AOP `@LogPerformance`, và S3 client tối ưu cho RustFS.",
+        "files": [
+          "common-lib/common-security/src/main/java/com/ecommerce/commonlib/security/BaseSecurityConfig.java",
+          "common-lib/common-security/src/main/java/com/ecommerce/commonlib/security/KeycloakRealmRoleConverter.java",
+          "common-lib/common-spring/src/main/java/com/ecommerce/commonlib/autoconfigure/RestClientAutoConfiguration.java",
+          "common-lib/common-spring/src/main/java/com/ecommerce/commonlib/web/filter/CorrelationIdFilter.java",
+          "common-lib/common-keycloak/src/main/java/com/ecommerce/commonlib/keycloak/KeycloakAuthClient.java",
+          "common-lib/common-storage/src/main/java/com/ecommerce/commonlib/storage/S3ObjectStorageService.java",
+          "common-lib/common-logging/src/main/java/com/ecommerce/commonlib/logging/LoggerAspect.java"
+        ],
+        "annotations": {}
+      },
+      {
+        "id": "identity-and-auth",
+        "label": "Identity & Backend-Mediated SSO (auth-service)",
+        "summary_markdown": "Cung cấp đăng ký tự phục vụ và luồng OIDC Authorization Code do backend trung gian hóa (`AuthController` + `SsoSessionStore`) để giữ `client_secret` ở server và tránh lộ JWT trên URL nhờ cơ chế single-use `ticket`. Khi đăng ký user mới (`UserServiceImpl.register`), hệ thống tạo tài khoản trên Keycloak trước rồi mới lưu PostgreSQL — có bù trừ xóa user trên Keycloak nếu lưu DB thất bại.",
+        "files": [
+          "auth-service/src/main/java/com/ecommerce/authservice/controller/AuthController.java",
+          "auth-service/src/main/java/com/ecommerce/authservice/service/SsoSessionStore.java",
+          "auth-service/src/main/java/com/ecommerce/authservice/service/UserServiceImpl.java",
+          "auth-service/src/main/java/com/ecommerce/authservice/config/SecurityConfig.java"
+        ],
+        "annotations": {}
+      },
+      {
+        "id": "commerce-order-payment",
+        "label": "Order, Payment & Async Notifications",
+        "summary_markdown": "Tổ hợp xử lý giao dịch cốt lõi: `order-service` (8084) quản lý giỏ hàng/đơn hàng và gọi `product-service` qua `RestClient` để làm giàu dữ liệu đọc; `payment-service` (8085) chặn thanh toán trùng bằng `existsByOrderIdAndIsPayed` rồi phát sự kiện JSON lên topic Kafka `SUCCESSFUL`; `notification-service` (8090) tiêu thụ sự kiện đó để lưu bản ghi đối soát, gửi email hóa đơn SMTP và phát tiếp xác nhận lên `profileOnboarded`.",
+        "files": [
+          "order-service/src/main/java/com/ecommerce/orderservice/controller/OrderController.java",
+          "order-service/src/main/java/com/ecommerce/orderservice/service/impl/OrderServiceImpl.java",
+          "order-service/src/main/java/com/ecommerce/orderservice/service/CallAPI.java",
+          "payment-service/src/main/java/com/ecommerce/paymentservice/service/impl/PaymentServiceImpl.java",
+          "payment-service/src/main/java/com/ecommerce/paymentservice/event/EventProducer.java",
+          "notification-service/src/main/java/com/ecommerce/notificationservice/event/EventConsumer.java",
+          "notification-service/src/main/java/com/ecommerce/notificationservice/service/impl/EmailServiceImpl.java"
+        ],
+        "annotations": {}
+      },
+      {
+        "id": "catalog-search-media",
+        "label": "Catalog, CDC Search & Object Storage",
+        "summary_markdown": "Quản trị danh mục sản phẩm (`product-service` :8086), tồn kho (`inventory-service` :8082), tệp đa phương tiện (`media-service` :8083 lưu object lên RustFS S3 và metadata vào PostgreSQL) và tìm kiếm toàn văn (`search-service` :8094). `search-service` lắng nghe topic Debezium CDC `dbproduct.public.product`, gọi ngược `product-service` để hydrate dữ liệu đầy đủ vào Elasticsearch 8, phục vụ tìm kiếm fuzzy có facet aggregations và autocomplete.",
+        "files": [
+          "product-service/src/main/java/com/ecommerce/productservice/controller/ProductController.java",
+          "search-service/src/main/java/com/ecommerce/search/consumer/ProductSyncDataConsumer.java",
+          "search-service/src/main/java/com/ecommerce/search/service/ProductSyncDataService.java",
+          "search-service/src/main/java/com/ecommerce/search/service/ProductService.java",
+          "media-service/src/main/java/com/ecommerce/media/service/MediaServiceImpl.java",
+          "inventory-service/src/main/java/com/ecommerce/inventoryservice/controller/InventoryController.java"
+        ],
+        "annotations": {}
+      },
+      {
+        "id": "domain-extensions-and-infra",
+        "label": "Domain Extensions & Cloud-Native Infrastructure",
+        "summary_markdown": "Bao gồm 5 dịch vụ miền mở rộng độc lập (`shipping-service` :8087, `promotion-service` :8093, `tax-service` :8091, `rating-service` :8089, `favourite-service` :8081) cùng toàn bộ lớp build/orchestration: parent `pom.xml` quản lý phiên bản tập trung + build image bằng Jib, `docker-compose.yml` cho chạy cục bộ (Postgres, Redis, Kafka KRaft, Elasticsearch, RustFS, Keycloak), và `k8s/` + `k3d-setup.sh` + ArgoCD GitOps.",
+        "files": [
+          "pom.xml",
+          "docker-compose.yml",
+          "k3d-setup.sh",
+          "shipping-service/src/main/java/com/ecommerce/shippingservice/controller/OrderItemController.java",
+          "promotion-service/src/main/java/com/ecommerce/promotion/controller/PromotionController.java",
+          "tax-service/src/main/java/com/ecommerce/tax/controller/TaxRateController.java",
+          "rating-service/src/main/java/com/ecommerce/rating/controller/RatingController.java"
+        ],
+        "annotations": {}
+      }
+    ]
+  },
+  "flows": [
+    {
+      "id": "sso-login-and-dual-layer-auth",
+      "title": "Đăng nhập SSO qua Keycloak & Xác thực JWT Hai Lớp",
+      "description": "Luồng xác thực end-to-end từ trình duyệt qua **Apache APISIX** tới `auth-service` và **Keycloak 26** theo mô hình Backend-Mediated Authorization Code với single-use `ticket`, sau đó chứng minh cách mọi request được bảo vệ đi qua **hai lớp xác thực JWT** (APISIX JWKS tại biên + `common-security` Resource Server bên trong từng microservice).",
+      "nodes": [
+        {
+          "id": "browser-start-sso",
+          "label": "Khởi tạo SSO & Định tuyến thẳng tới APISIX",
+          "description": "Thay vì proxy qua Next.js server, `resolveApiBaseUrl()` tự cắt subdomain (`admin.ecommerce.local` → `api.ecommerce.local`) để trình duyệt nói chuyện trực tiếp với APISIX. Khi người dùng bấm đăng nhập, `useLogin()` lưu đường dẫn đích vào `sessionStorage` rồi chuyển hướng sang `/api/v1/auth/login?redirect_uri=...`.",
+          "tech": [
+            "Next.js",
+            "Axios"
+          ],
+          "code_snippet": "if (typeof window !== \"undefined\") {\n  const { protocol, hostname, port } = window.location;\n  const parts = hostname.split(\".\");\n  const rootDomain = parts.length > 2 ? parts.slice(1).join(\".\") : hostname;\n  return `${protocol}//api.${rootDomain}${port ? `:${port}` : \"\"}`;\n}",
+          "source_location": {
+            "file": "frontend/packages/lib/src/api.ts",
+            "line": 10
+          },
+          "annotations": {}
+        },
+        {
+          "id": "apisix-auth-rewrite",
+          "label": "APISIX Public Route Rewrite & Rate Limit",
+          "description": "Route `auth-public` trên APISIX cho phép `/api/v1/auth/*` đi qua không cần Bearer token nhưng vẫn chịu global rule (`limit-count` 1200 req/60s theo IP và CORS). Plugin `proxy-rewrite` tự chèn prefix `/auth/` để khớp `server.servlet.context-path` của `auth-service`.",
+          "tech": [
+            "Apache APISIX"
+          ],
+          "code_snippet": "- id: auth-public\n  upstream_id: 1\n  uri: /api/v1/auth/*\n  plugins:\n    proxy-rewrite:\n      regex_uri:\n      - ^/(.*)\n      - /auth/$1",
+          "source_location": {
+            "file": "deploy/apisix/apisix.yaml",
+            "line": 71
+          },
+          "annotations": {}
+        },
+        {
+          "id": "auth-initiate-oidc",
+          "label": "Chống Open-Redirect & Tạo CSRF State",
+          "description": "`AuthController.ssoLogin()` kiểm tra `redirect_uri` theo danh sách cho phép `allowedRedirectUris` (chặn open-redirect), tạo mã `state` ngẫu nhiên 32-byte gắn với đích quay về, rồi trả `302 Found` sang trang đăng nhập Keycloak với `redirect_uri` trỏ về callback của backend.",
+          "tech": [
+            "Spring MVC",
+            "OIDC"
+          ],
+          "code_snippet": "String frontendRedirect = resolveFrontendRedirect(redirectUri);\nString state = ssoSessionStore.createLoginState(frontendRedirect);\nString authorizeUrl = UriComponentsBuilder.fromUriString(keycloakProperties.authorizationEndpoint())\n        .queryParam(\"client_id\", keycloakProperties.getClientId())\n        .queryParam(\"response_type\", \"code\")\n        .queryParam(\"redirect_uri\", ssoProperties.getBackendCallbackUrl())\n        .queryParam(\"state\", state).build().encode().toUriString();\nreturn ResponseEntity.status(HttpStatus.FOUND).location(URI.create(authorizeUrl)).build();",
+          "source_location": {
+            "file": "auth-service/src/main/java/com/ecommerce/authservice/controller/AuthController.java",
+            "line": 59
+          },
+          "annotations": {}
+        },
+        {
+          "id": "keycloak-code-exchange",
+          "label": "Đổi Authorization Code lấy JWT tại Server",
+          "description": "Sau khi người dùng đăng nhập thành công trên Keycloak, `ssoCallback()` xác thực và hủy `state`, rồi gọi `KeycloakAuthClient.exchangeAuthorizationCode()` qua `RestClient` tái sử dụng (không tạo client mới mỗi request). Nhờ đổi mã ở backend, `client_secret` của Keycloak không bao giờ phải gửi xuống trình duyệt.",
+          "tech": [
+            "Keycloak 26",
+            "RestClient",
+            "OAuth2"
+          ],
+          "code_snippet": "public KeycloakTokenResponse exchangeAuthorizationCode(String code, String redirectUri) {\n    MultiValueMap<String, String> form = baseClientForm();\n    form.add(GRANT_TYPE, GRANT_AUTHORIZATION_CODE);\n    form.add(CODE, Objects.requireNonNull(code, \"code\"));\n    form.add(REDIRECT_URI, Objects.requireNonNull(redirectUri, \"redirectUri\"));\n    return postToken(form);\n}",
+          "source_location": {
+            "file": "common-lib/common-keycloak/src/main/java/com/ecommerce/commonlib/keycloak/KeycloakAuthClient.java",
+            "line": 83
+          },
+          "annotations": {}
+        },
+        {
+          "id": "sso-single-use-ticket",
+          "label": "Cất Token sau Single-Use Ticket (In-Memory)",
+          "description": "Thay vì nhét `access_token` vào query string (dễ rò rỉ qua lịch sử trình duyệt/proxy log), `SsoSessionStore` lưu bộ token sau một `ticket` dùng một lần rồi redirect về frontend. Thiết kế đáng chú ý: store dùng `ConcurrentHashMap` nội bộ nên hiện chỉ chạy an toàn với **1 replica `auth-service`** (scale ngang phải chuyển sang Redis).",
+          "tech": [
+            "Java ConcurrentHashMap"
+          ],
+          "code_snippet": "public String storeTokens(KeycloakTokenResponse tokens) {\n    purgeExpired();\n    String ticket = randomToken();\n    tickets.put(ticket, new Entry<>(tokens, expiry(properties.getTicketTtlSeconds())));\n    return ticket;\n}",
+          "source_location": {
+            "file": "auth-service/src/main/java/com/ecommerce/authservice/service/SsoSessionStore.java",
+            "line": 60
+          },
+          "annotations": {}
+        },
+        {
+          "id": "frontend-ticket-session",
+          "label": "Đổi Ticket lấy Token & Tự Refresh khi 401",
+          "description": "Trang `/auth/callback` gọi `GET /api/v1/auth/session?ticket=...` đúng một lần (bảo vệ bằng `useRef` chống React StrictMode double-invoke), lưu `access_token`/`refresh_token`, lấy profile best-effort từ `/api/v1/users/me` rồi điều hướng về `sso_next`. Từ đây, Axios response interceptor tự gọi `/api/v1/auth/refresh` khi token hết hạn.",
+          "tech": [
+            "React 19",
+            "Zustand",
+            "Axios"
+          ],
+          "code_snippet": "const res = await authApi.getSession(ticket);\nconst tokens = res.data?.data;\nif (!tokens?.access_token) throw new Error(\"missing access token\");\nlocalStorage.setItem(\"access_token\", tokens.access_token);\nconst profileRes = await authApi.getProfile();\nsetAuth(user, tokens.access_token, tokens.refresh_token);",
+          "source_location": {
+            "file": "frontend/apps/web/src/hooks/useAuth.ts",
+            "line": 50
+          },
+          "annotations": {}
+        },
+        {
+          "id": "apisix-jwt-edge-check",
+          "label": "Lớp 1: APISIX Xác thực JWT bằng JWKS",
+          "description": "Với mọi API bảo vệ (`/api/v1/users/*`, `/api/orders/*`, `/api/payments/*`...), plugin `openid-connect` trên APISIX chạy ở chế độ `bearer_only: true` và `use_jwks: true` để kiểm tra chữ ký `RS256` cục bộ từ JWKS của Keycloak, chặn ngay request không hợp lệ trước khi chạm tới microservice.",
+          "tech": [
+            "Apache APISIX",
+            "OIDC JWKS"
+          ],
+          "code_snippet": "openid-connect:\n  client_id: ecommerce-client\n  client_secret: $env://KEYCLOAK_CLIENT_SECRET\n  discovery: http://keycloak:8080/realms/ecommerce/.well-known/openid-configuration\n  bearer_only: true\n  use_jwks: true\n  token_signing_alg_values_expected: RS256",
+          "source_location": {
+            "file": "deploy/apisix/apisix.yaml",
+            "line": 174
+          },
+          "annotations": {}
+        },
+        {
+          "id": "resource-server-role-mapping",
+          "label": "Lớp 2: Resource Server & Dual Role Mapping",
+          "description": "Bên trong từng microservice, `BaseSecurityConfig` (auto-config từ `common-security`) tiếp tục xác thực JWT stateless và dùng `KeycloakRealmRoleConverter` trích xuất `realm_access.roles`. Điểm khéo léo: mỗi role được phát ra **cả dạng gốc và dạng có prefix `ROLE_`** để tương thích đồng thời với `hasAuthority('ADMIN')` và `hasRole('ADMIN')` trên toàn hệ thống.",
+          "tech": [
+            "Spring Security 6",
+            "OAuth2 Resource Server"
+          ],
+          "code_snippet": "List<GrantedAuthority> authorities = new ArrayList<>(rawRoles.size() * 2);\nfor (Object raw : rawRoles) {\n    String role = Objects.toString(raw);\n    authorities.add(new SimpleGrantedAuthority(role));\n    authorities.add(new SimpleGrantedAuthority(role.startsWith(ROLE_PREFIX) ? role : ROLE_PREFIX + role));\n}\nreturn authorities;",
+          "source_location": {
+            "file": "common-lib/common-security/src/main/java/com/ecommerce/commonlib/security/KeycloakRealmRoleConverter.java",
+            "line": 41
+          },
+          "annotations": {}
+        }
+      ],
+      "edges": [
+        {
+          "from": "browser-start-sso",
+          "to": "apisix-auth-rewrite",
+          "label": "GET /api/v1/auth/login?redirect_uri=..."
+        },
+        {
+          "from": "apisix-auth-rewrite",
+          "to": "auth-initiate-oidc",
+          "label": "Proxy rewrite → /auth/api/v1/auth/login"
+        },
+        {
+          "from": "auth-initiate-oidc",
+          "to": "keycloak-code-exchange",
+          "label": "302 Keycloak login → callback với code + state"
+        },
+        {
+          "from": "keycloak-code-exchange",
+          "to": "sso-single-use-ticket",
+          "label": "KeycloakTokenResponse (access + refresh)"
+        },
+        {
+          "from": "sso-single-use-ticket",
+          "to": "frontend-ticket-session",
+          "label": "302 /auth/callback?ticket=... → GET /session"
+        },
+        {
+          "from": "frontend-ticket-session",
+          "to": "apisix-jwt-edge-check",
+          "label": "Authorization: Bearer <JWT>"
+        },
+        {
+          "from": "apisix-jwt-edge-check",
+          "to": "resource-server-role-mapping",
+          "label": "Forwarded verified JWT"
+        }
+      ]
+    },
+    {
+      "id": "checkout-payment-notification",
+      "title": "Đặt hàng, Thanh toán Idempotent & Thông báo Bất đồng bộ qua Kafka",
+      "description": "Luồng nghiệp vụ giao dịch chính từ nút **Đặt hàng** trên Storefront, đi qua APISIX và bộ lọc `CorrelationIdFilter`, tạo đơn tại `order-service`, ghi nhận thanh toán chống trùng lặp tại `payment-service`, phát sự kiện bất đồng bộ qua **Apache Kafka (KRaft)** sang `notification-service` để lưu đối soát và gửi email hóa đơn SMTP.",
+      "nodes": [
+        {
+          "id": "checkout-two-step-submit",
+          "label": "Checkout 2 Bước từ Storefront",
+          "description": "Điểm bất ngờ về kiến trúc: thay vì có backend orchestrator/saga trung tâm, chính `CheckoutPage` ở frontend thực hiện tuần tự 2 lời gọi API — tạo `Order` trước rồi lấy `orderId` gọi tiếp `paymentApi.create()`. Lưu ý nghiệp vụ: miễn phí ship từ `500,000`, và payload tạo đơn hiện gắn `productId` từ `items[0]`.",
+          "tech": [
+            "Next.js",
+            "Zustand",
+            "Axios"
+          ],
+          "code_snippet": "const orderRes = await orderApi.create({\n  orderDate: new Date().toISOString(),\n  orderDesc: shipping.note || \"EzBuy order\",\n  orderFee: total,\n  productId: firstItem.product.productId,\n});\nconst newOrderId = orderRes.data?.data?.orderId;\nawait paymentApi.create({ isPayed: paymentMethod !== \"COD\", paymentStatus: paymentMethod === \"COD\" ? \"NOT_STARTED\" : \"IN_PROGRESS\", orderId: newOrderId });",
+          "source_location": {
+            "file": "frontend/apps/web/src/app/[locale]/(storefront)/checkout/page.tsx",
+            "line": 70
+          },
+          "annotations": {}
+        },
+        {
+          "id": "apisix-commerce-routing",
+          "label": "APISIX Bảo vệ & Rewrite Route Order/Payment",
+          "description": "Cả `/api/orders` và `/api/payments` đều bắt buộc đi qua plugin `openid-connect` (`RS256` JWKS) trước khi được APISIX rewrite sang `/order/api/orders` (port `8084`) và `/payment/api/payments` (port `8085`).",
+          "tech": [
+            "Apache APISIX",
+            "OIDC"
+          ],
+          "code_snippet": "- id: order-orders\n  upstream_id: 3\n  uris: [/api/orders, /api/orders/*]\n  plugins:\n    openid-connect: { client_id: ecommerce-client, bearer_only: true, use_jwks: true }\n    proxy-rewrite: { regex_uri: [\"^/(.*)\", \"/order/$1\"] }",
+          "source_location": {
+            "file": "deploy/apisix/apisix.yaml",
+            "line": 204
+          },
+          "annotations": {}
+        },
+        {
+          "id": "correlation-id-filter",
+          "label": "Gắn Correlation ID vào MDC & Outbound HTTP",
+          "description": "`CorrelationIdFilter` trong `common-spring` chạy ở mức `Ordered.HIGHEST_PRECEDENCE` (trước cả Spring Security) để sinh hoặc kế thừa `X-Correlation-Id`/`X-Request-Id` vào SLF4J MDC và echo lại response header. Khi service gọi tiếp HTTP nội bộ, `CorrelationIdPropagationInterceptor` của `RestClientAutoConfiguration` tự đính kèm hai header này giúp nối mạch trace xuyên dịch vụ.",
+          "tech": [
+            "Spring Web",
+            "SLF4J MDC"
+          ],
+          "code_snippet": "String correlationId = headerOrNew(request, CORRELATION_ID_HEADER);\nString requestId = headerOrNew(request, REQUEST_ID_HEADER);\nMDC.put(MdcKey.CORRELATION_ID, correlationId);\nMDC.put(MdcKey.REQUEST_ID, requestId);\nresponse.setHeader(CORRELATION_ID_HEADER, correlationId);\nchain.doFilter(request, response);",
+          "source_location": {
+            "file": "common-lib/common-spring/src/main/java/com/ecommerce/commonlib/web/filter/CorrelationIdFilter.java",
+            "line": 41
+          },
+          "annotations": {}
+        },
+        {
+          "id": "order-persist-and-enrich",
+          "label": "Lưu Đơn hàng & Làm giàu Dữ liệu Sản phẩm",
+          "description": "`OrderController.save()` yêu cầu quyền `USER` và ghi `Order` vào database PostgreSQL riêng `orderservice`. Ở chiều đọc (`findById`/`findAll`), `OrderServiceImpl` chủ động gọi `http://product-service:8086/api/products/{id}` qua `CallAPI` để ghép `ProductDto`, và nuốt lỗi enrichment (log error) để đơn hàng vẫn trả về được khi `product-service` gián đoạn.",
+          "tech": [
+            "Spring Data JPA",
+            "PostgreSQL 16",
+            "RestClient"
+          ],
+          "code_snippet": "OrderDto orderDto = orderRepository.findById(orderId)\n        .map(OrderMappingHelper::map)\n        .orElseThrow(() -> new OrderNotFoundException(String.format(\"Order with id: %d not found\", orderId)));\ntry {\n    orderDto.setProductDto(callAPI.receiverProductDto(orderDto.getProductId()));\n} catch (Exception e) {\n    log.error(\"Error fetching product info: {}\", e.getMessage());\n}",
+          "source_location": {
+            "file": "order-service/src/main/java/com/ecommerce/orderservice/service/impl/OrderServiceImpl.java",
+            "line": 67
+          },
+          "annotations": {}
+        },
+        {
+          "id": "payment-idempotent-save",
+          "label": "Chặn Thanh toán Trùng & Lưu Payment",
+          "description": "Trong giao dịch `@Transactional`, `PaymentServiceImpl.save()` kiểm tra `existsByOrderIdAndIsPayed(orderId)` để chống double-payment trước khi lưu vào database `paymentservice`, sau đó dựng `KafkaPaymentDto` phục vụ bước phát sự kiện bất đồng bộ. (Ghi chú: chiều đọc `CallAPI` của `payment-service` vẫn còn dùng host kiểu Eureka `http://ORDER-SERVICE` cần lưu ý khi vận hành không Eureka).",
+          "tech": [
+            "Spring Data JPA",
+            "PostgreSQL 16"
+          ],
+          "code_snippet": "if (paymentRepository.existsByOrderIdAndIsPayed(paymentDto.getOrderId())) {\n    throw new PaymentNotFoundException(\"Order has already been paid.\");\n}\nPaymentDto savedPaymentDto = PaymentMappingHelper.map(paymentRepository.save(PaymentMappingHelper.map(paymentDto)));\nKafkaPaymentDto kafkaPaymentDto = KafkaPaymentDto.builder()\n        .paymentId(savedPaymentDto.getPaymentId()).isPayed(savedPaymentDto.getIsPayed())\n        .paymentStatus(savedPaymentDto.getPaymentStatus()).orderId(savedPaymentDto.getOrderId()).userId(savedPaymentDto.getUserId()).build();\neventProducer.send(KafkaConstant.STATUS_PAYMENT_SUCCESSFUL, gson.toJson(kafkaPaymentDto));",
+          "source_location": {
+            "file": "payment-service/src/main/java/com/ecommerce/paymentservice/service/impl/PaymentServiceImpl.java",
+            "line": 109
+          },
+          "annotations": {}
+        },
+        {
+          "id": "payment-kafka-publish",
+          "label": "Phát Sự kiện Thanh toán lên Kafka KRaft",
+          "description": "`EventProducer.send()` gửi chuỗi JSON lên topic `SUCCESSFUL` (`KafkaConstant.STATUS_PAYMENT_SUCCESSFUL`) bằng `KafkaTemplate` bất đồng bộ (fire-and-forget với callback log offset/lỗi), tách rời thời gian phản hồi checkout khỏi độ trễ gửi mail.",
+          "tech": [
+            "Apache Kafka 3.9",
+            "Spring Kafka"
+          ],
+          "code_snippet": "kafkaTemplate.send(topic, message)\n        .whenComplete((result, ex) -> {\n            if (ex != null) {\n                log.error(\"Failed to send Kafka message to topic {}: {}\", topic, ex.getMessage());\n            } else {\n                log.debug(\"Sent message to topic {} offset {}\", topic, result.getRecordMetadata().offset());\n            }\n        });",
+          "source_location": {
+            "file": "payment-service/src/main/java/com/ecommerce/paymentservice/event/EventProducer.java",
+            "line": 18
+          },
+          "annotations": {}
+        },
+        {
+          "id": "notification-kafka-consume",
+          "label": "Tiêu thụ Sự kiện & Lưu Đối soát Notification",
+          "description": "`EventConsumer.paymentOrderKafkaOnboarding()` lắng nghe topic `SUCCESSFUL` theo consumer group cấu hình, deserialize JSON bằng Gson, lưu bản sao `Payment` vào database cục bộ của `notification-service` và phát sự kiện hoàn tất sang topic `profileOnboarded`.",
+          "tech": [
+            "Spring Kafka",
+            "PostgreSQL 16",
+            "Gson"
+          ],
+          "code_snippet": "@KafkaListener(topics = KafkaConstant.STATUS_PAYMENT_SUCCESSFUL, groupId = \"${payment.kafka.consumer-group-id}\")\npublic void paymentOrderKafkaOnboarding(String message) {\n    PaymentDto paymentDto = gson.fromJson(message, PaymentDto.class);\n    paymentService.savePayment(paymentDto);\n    eventProducer.send(KafkaConstant.PROFILE_ONBOARDED_TOPIC, gson.toJson(paymentDto));\n    String emailResult = emailService.sendSimpleMail(emailDetails);\n    eventProducer.send(KafkaConstant.PROFILE_ONBOARDED_TOPIC, gson.toJson(emailResult));\n}",
+          "source_location": {
+            "file": "notification-service/src/main/java/com/ecommerce/notificationservice/event/EventConsumer.java",
+            "line": 41
+          },
+          "annotations": {}
+        },
+        {
+          "id": "smtp-invoice-dispatch",
+          "label": "Gửi Email Hóa đơn qua SMTP",
+          "description": "`EmailServiceImpl.sendSimpleMail()` gọi `JavaMailSender` gửi hóa đơn thanh toán. Thiết kế đáng lưu ý: ngoại lệ SMTP được bắt nội bộ và trả về chuỗi `\"Error while Sending Mail\"` thay vì ném exception, tránh vòng lặp retry vô hạn làm tắc Kafka partition nhưng cần giám sát log khi mail lỗi.",
+          "tech": [
+            "Spring Mail",
+            "SMTP"
+          ],
+          "code_snippet": "SimpleMailMessage mailMessage = new SimpleMailMessage();\nmailMessage.setFrom(fromEmail);\nmailMessage.setTo(details.getRecipient());\nmailMessage.setText(details.getMsgBody());\nmailMessage.setSubject(details.getSubject());\njavaMailSender.send(mailMessage);\nreturn \"Mail Sent Successfully\";",
+          "source_location": {
+            "file": "notification-service/src/main/java/com/ecommerce/notificationservice/service/impl/EmailServiceImpl.java",
+            "line": 36
+          },
+          "annotations": {}
+        }
+      ],
+      "edges": [
+        {
+          "from": "checkout-two-step-submit",
+          "to": "apisix-commerce-routing",
+          "label": "POST /api/orders rồi POST /api/payments"
+        },
+        {
+          "from": "apisix-commerce-routing",
+          "to": "correlation-id-filter",
+          "label": "Verified JWT + rewritten path"
+        },
+        {
+          "from": "correlation-id-filter",
+          "to": "order-persist-and-enrich",
+          "label": "Step 1: Lưu Order (MDC trace active)"
+        },
+        {
+          "from": "correlation-id-filter",
+          "to": "payment-idempotent-save",
+          "label": "Step 2: Tạo Payment theo orderId"
+        },
+        {
+          "from": "payment-idempotent-save",
+          "to": "payment-kafka-publish",
+          "label": "KafkaPaymentDto JSON"
+        },
+        {
+          "from": "payment-kafka-publish",
+          "to": "notification-kafka-consume",
+          "label": "Kafka topic SUCCESSFUL"
+        },
+        {
+          "from": "notification-kafka-consume",
+          "to": "smtp-invoice-dispatch",
+          "label": "EmailDetails hóa đơn"
+        }
+      ]
+    },
+    {
+      "id": "catalog-cdc-search-pipeline",
+      "title": "Đồng bộ CDC Sản phẩm sang Elasticsearch & Tìm kiếm Faceted",
+      "description": "Luồng CQRS tách biệt ghi/đọc cho danh mục sản phẩm: thay đổi từ PostgreSQL (`product-service`) đi qua topic Debezium CDC trên **Kafka** tới `search-service`, được **hydrate lại qua HTTP** trước khi lập chỉ mục vào **Elasticsearch 8**, phục vụ cả tìm kiếm fuzzy kèm bộ lọc/facet và gợi ý gõ nhanh trên Storefront.",
+      "nodes": [
+        {
+          "id": "product-catalog-write",
+          "label": "Ghi Danh mục Sản phẩm vào PostgreSQL",
+          "description": "`ProductController` trong `product-service` (port `8086`) tiếp nhận CRUD sản phẩm và lưu vào PostgreSQL (`productservice`) — nguồn dữ liệu chuẩn (source of truth) mà Debezium đẩy thay đổi sang topic Kafka `dbproduct.public.product`.",
+          "tech": [
+            "Spring MVC",
+            "PostgreSQL 16"
+          ],
+          "code_snippet": "@PostMapping\npublic ResponseEntity<ProductDto> save(@RequestBody @NotNull @Valid final ProductDto productDto) {\n    log.info(\"ProductDto, resource; save product\");\n    return ResponseEntity.ok(productService.save(productDto));\n}",
+          "source_location": {
+            "file": "product-service/src/main/java/com/ecommerce/productservice/controller/ProductController.java",
+            "line": 39
+          },
+          "annotations": {}
+        },
+        {
+          "id": "kafka-cdc-consumer",
+          "label": "Tiêu thụ Sự kiện Debezium CDC theo Operation",
+          "description": "`ProductSyncDataConsumer` lắng nghe topic `dbproduct.public.product` (cấu hình trong `application.yml`). Thay vì đọc toàn bộ payload cột của bảng trong sự kiện CDC, consumer chỉ trích `op` (`c`, `r`, `u`, `d`) và khóa `id` từ JSON rồi điều phối sang `createProduct`, `updateProduct` hoặc `deleteProduct`.",
+          "tech": [
+            "Apache Kafka 3.9",
+            "Debezium CDC",
+            "Gson"
+          ],
+          "code_snippet": "String action = String.valueOf(valueObject.get(\"op\")).replaceAll(\"\\\"\", \"\");\nLong id = keyObject.get(\"id\").getAsLong();\nswitch (action) {\n    case Action.CREATE, Action.READ -> productSyncDataService.createProduct(id);\n    case Action.UPDATE -> productSyncDataService.updateProduct(id);\n    case Action.DELETE -> productSyncDataService.deleteProduct(id);\n}",
+          "source_location": {
+            "file": "search-service/src/main/java/com/ecommerce/search/consumer/ProductSyncDataConsumer.java",
+            "line": 31
+          },
+          "annotations": {}
+        },
+        {
+          "id": "product-http-hydration",
+          "label": "Hydrate Dữ liệu Đầy đủ qua RestClient",
+          "description": "Quyết định thiết kế nổi bật (Claim-Check / Event-Carried ID): sự kiện CDC cấp bảng chỉ có dữ liệu phẳng của bảng `product`, nên `ProductSyncDataService.getProductEsDetailById()` gọi ngược HTTP `GET /storefront/products-es/{id}` tới `product-service` để lấy đủ `brand`, `categories`, `attributes` và trạng thái publish đã join sẵn.",
+          "tech": [
+            "RestClient",
+            "HTTP"
+          ],
+          "code_snippet": "public ProductEsDetailVm getProductEsDetailById(Long id) {\n    final URI url = UriComponentsBuilder.fromHttpUrl(\n            serviceUrlConfig.product()).path(\"/storefront/products-es/{id}\").buildAndExpand(id).toUri();\n    return restClient.get()\n            .uri(url)\n            .retrieve()\n            .body(ProductEsDetailVm.class);\n}",
+          "source_location": {
+            "file": "search-service/src/main/java/com/ecommerce/search/service/ProductSyncDataService.java",
+            "line": 22
+          },
+          "annotations": {}
+        },
+        {
+          "id": "elasticsearch-index-upsert",
+          "label": "Lập chỉ mục Document vào Elasticsearch 8",
+          "description": "`ProductSyncDataService` ánh xạ `ProductEsDetailVm` sang document `Product` đã phi chuẩn hóa (denormalized) rồi lưu/cập nhật/xóa trong Elasticsearch 8 thông qua `ImperativeClientConfig` và Spring Data Elasticsearch repository.",
+          "tech": [
+            "Elasticsearch 8",
+            "Spring Data Elasticsearch"
+          ],
+          "code_snippet": "Product product = Product.builder()\n        .id(id).name(productEsDetailVm.name()).slug(productEsDetailVm.slug())\n        .price(productEsDetailVm.price()).isPublished(productEsDetailVm.isPublished())\n        .brand(productEsDetailVm.brand()).categories(productEsDetailVm.categories())\n        .attributes(productEsDetailVm.attributes()).build();\nproductRepository.save(product);",
+          "source_location": {
+            "file": "search-service/src/main/java/com/ecommerce/search/service/ProductSyncDataService.java",
+            "line": 53
+          },
+          "annotations": {}
+        },
+        {
+          "id": "apisix-search-route",
+          "label": "APISIX Public Storefront Search Route",
+          "description": "Hai endpoint tìm kiếm của storefront (`/storefront/catalog-search` và `/storefront/search_suggest`) được mở công khai trên APISIX (không cần OIDC token) và rewrite thêm context-path `/search/` tới `search-service:8094` (chạy trên Java 21 Virtual Threads).",
+          "tech": [
+            "Apache APISIX",
+            "Java 21 Virtual Threads"
+          ],
+          "code_snippet": "- id: search-storefront\n  upstream_id: 11\n  uris:\n  - /storefront/catalog-search\n  - /storefront/search_suggest\n  plugins:\n    proxy-rewrite:\n      regex_uri: [\"^/(.*)\", \"/search/$1\"]",
+          "source_location": {
+            "file": "deploy/apisix/apisix.yaml",
+            "line": 101
+          },
+          "annotations": {}
+        },
+        {
+          "id": "search-controller-entry",
+          "label": "Tách Nhánh Tìm kiếm Nâng cao & Gợi ý Nhanh",
+          "description": "`ProductController` của `search-service` tách rõ hai hợp đồng đọc tối ưu cho UI: `catalog-search` nhận bộ lọc đa chiều (`brand`, `category`, `attribute`, khoảng giá, `sortType`, phân trang) và `search_suggest` chỉ nhận `keyword` phục vụ gõ phím liên tục.",
+          "tech": [
+            "Spring MVC"
+          ],
+          "code_snippet": "@GetMapping(\"/storefront/catalog-search\")\npublic ResponseEntity<ProductListGetVm> findProductAdvance(@RequestParam(defaultValue = \"\") String keyword,\n        @RequestParam(defaultValue = \"0\") Integer page, @RequestParam(defaultValue = \"12\") Integer size,\n        @RequestParam(required = false) String brand, @RequestParam(required = false) String category,\n        @RequestParam(required = false) Double minPrice, @RequestParam(required = false) Double maxPrice,\n        @RequestParam(defaultValue = \"DEFAULT\") SortType sortType) {\n    return ResponseEntity.ok(productService.findProductAdvance(keyword, page, size, brand, category, attribute, minPrice, maxPrice, sortType));\n}",
+          "source_location": {
+            "file": "search-service/src/main/java/com/ecommerce/search/controller/ProductController.java",
+            "line": 20
+          },
+          "annotations": {}
+        },
+        {
+          "id": "es-fuzzy-faceted-query",
+          "label": "Truy vấn Fuzzy Multi-Match & 3 Facet Aggregations",
+          "description": "`ProductService.findProductAdvance()` dựng `NativeQuery` kết hợp tìm mờ `multiMatch` (`Fuzziness.ONE` trên `name` và `brand`), bộ lọc tách dấu phẩy không phân biệt hoa thường + khoảng giá, đồng thời tính **3 `terms` aggregations** (`categories`, `attributes`, `brands`) trong cùng một truy vấn để frontend dựng sidebar lọc động.",
+          "tech": [
+            "Elasticsearch 8",
+            "Spring Data Elasticsearch"
+          ],
+          "code_snippet": "NativeQueryBuilder nativeQuery = NativeQuery.builder()\n        .withAggregation(\"categories\", Aggregation.of(a -> a.terms(ta -> ta.field(ProductField.CATEGORIES))))\n        .withAggregation(\"attributes\", Aggregation.of(a -> a.terms(ta -> ta.field(ProductField.ATTRIBUTES))))\n        .withAggregation(\"brands\", Aggregation.of(a -> a.terms(ta -> ta.field(ProductField.BRAND))))\n        .withQuery(q -> q.bool(b -> b.should(s -> s.multiMatch(m -> m\n                .fields(ProductField.NAME, ProductField.BRAND).query(keyword).fuzziness(Fuzziness.ONE.asString())))))\n        .withPageable(PageRequest.of(page, size));",
+          "source_location": {
+            "file": "search-service/src/main/java/com/ecommerce/search/service/ProductService.java",
+            "line": 49
+          },
+          "annotations": {}
+        },
+        {
+          "id": "es-prefix-autocomplete",
+          "label": "Autocomplete Tối ưu Băng thông bằng Source Filter",
+          "description": "`autoCompleteProductName()` dùng `matchPhrasePrefix` trên trường `name` kết hợp `FetchSourceFilter([\"name\"])` để Elasticsearch chỉ trả về đúng tên sản phẩm, tránh tải toàn bộ document lớn cho mỗi lần người dùng gõ phím.",
+          "tech": [
+            "Elasticsearch 8",
+            "Spring Data Elasticsearch"
+          ],
+          "code_snippet": "NativeQuery matchQuery = NativeQuery.builder()\n        .withQuery(q -> q.matchPhrasePrefix(mp -> mp.field(\"name\").query(keyword)))\n        .withSourceFilter(new FetchSourceFilter(new String[]{\"name\"}, null))\n        .build();\nSearchHits<Product> result = elasticsearchOperations.search(matchQuery, Product.class);",
+          "source_location": {
+            "file": "search-service/src/main/java/com/ecommerce/search/service/ProductService.java",
+            "line": 152
+          },
+          "annotations": {}
+        }
+      ],
+      "edges": [
+        {
+          "from": "product-catalog-write",
+          "to": "kafka-cdc-consumer",
+          "label": "Debezium CDC topic dbproduct.public.product"
+        },
+        {
+          "from": "kafka-cdc-consumer",
+          "to": "product-http-hydration",
+          "label": "op = c/r/u → fetch full detail"
+        },
+        {
+          "from": "product-http-hydration",
+          "to": "elasticsearch-index-upsert",
+          "label": "Hydrated ProductEsDetailVm"
+        },
+        {
+          "from": "kafka-cdc-consumer",
+          "to": "elasticsearch-index-upsert",
+          "label": "op = d → deleteById"
+        },
+        {
+          "from": "apisix-search-route",
+          "to": "search-controller-entry",
+          "label": "Proxy rewrite → /search/storefront/*"
+        },
+        {
+          "from": "search-controller-entry",
+          "to": "es-fuzzy-faceted-query",
+          "label": "GET /storefront/catalog-search"
+        },
+        {
+          "from": "search-controller-entry",
+          "to": "es-prefix-autocomplete",
+          "label": "GET /storefront/search_suggest"
+        },
+        {
+          "from": "elasticsearch-index-upsert",
+          "to": "es-fuzzy-faceted-query",
+          "label": "Phục vụ tìm kiếm & terms facets"
+        },
+        {
+          "from": "elasticsearch-index-upsert",
+          "to": "es-prefix-autocomplete",
+          "label": "Phục vụ gợi ý prefix theo tên"
+        }
+      ]
+    }
+  ]
+}

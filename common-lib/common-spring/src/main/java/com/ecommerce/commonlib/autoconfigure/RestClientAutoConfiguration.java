@@ -81,6 +81,12 @@ public class RestClientAutoConfiguration {
                 .requestInterceptor(new CorrelationIdPropagationInterceptor());
     }
 
+    @Bean
+    @ConditionalOnMissingBean(RestClient.class)
+    public RestClient restClient(RestClient.Builder restClientBuilder) {
+        return restClientBuilder.build();
+    }
+
     /**
      * Forwards X-Correlation-Id and X-Request-Id from the current MDC context
      * to outbound HTTP calls so distributed traces stay connected.

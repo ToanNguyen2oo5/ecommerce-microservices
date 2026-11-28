@@ -23,7 +23,7 @@ spring:
       group-id: search
 ---
 elasticsearch:
-  url: ${ELASTICSEARCH_URL:http://localhost:9200}
+  url: ${ELASTICSEARCH_URL:localhost:9200}
   username: ${ELASTICSEARCH_USERNAME:}
   password: ${ELASTICSEARCH_PASSWORD:}
 ---
